@@ -21,7 +21,15 @@ def jit(b):
     for i in range(1, len(q)):
         if q[i] @ q[i - 1] < 0: q[i] = -q[i]
     return float(np.percentile(np.degrees(2 * np.linalg.norm(q[2:] - 2 * q[1:-1] + q[:-2], axis=1)), 99))
-for b, lim in (('COM ', 6), ('Spn1', 6), ('Head', 6), ('LClf', 8), ('RClf', 8), ('LHnd', 14), ('RHnd', 14)): chk('jitter %s p99' % b.strip(), jit(b), lim)
+def vid_knee(s):   # the VIDEO's own knee-local acceleration p99 (deg): fast real bounces are motion, not jitter (dance_15: solved == video 11.3/13.0)
+    from mocap_lib import m2q
+    q = m2q(np.swapaxes(Wt[s + 'TH'], -1, -2) @ Wt[s + 'CF'])
+    for i in range(1, len(q)):
+        if q[i] @ q[i - 1] < 0: q[i] = -q[i]
+    return float(np.percentile(np.degrees(2 * np.linalg.norm(q[2:] - 2 * q[1:-1] + q[:-2], axis=1)), 99))
+for b, lim in (('COM ', 6), ('Spn1', 6), ('Head', 6), ('LClf', 8), ('RClf', 8), ('LHnd', 14), ('RHnd', 14)):
+    if b in ('LClf', 'RClf'): lim = round(max(lim, 1.15 * vid_knee(b[0])), 1)   # jitter = acceleration the video doesn't have
+    chk('jitter %s p99' % b.strip(), jit(b), lim)
 def seam():
     """loop seam: largest per-frame rotation step of any bone within 3 frames of the wrap, minus that bone's own interior p99 step
     (a natural fast move is not a pop). dance_2 had a 134 deg thigh pop here that the p99 jitter checks could not see."""
