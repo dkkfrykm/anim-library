@@ -12,8 +12,28 @@ def chk(name, val, lim, fmt='%.1f'): ok = val <= lim; res.append(ok); print(('PA
 for k, lim in (('COM', 15), ('SP1', 15), ('SP2', 15), ('NECK', 20), ('HEAD', 20)): chk('%s err vs video p95 deg' % k, float(np.percentile(err(k), 95)), lim)
 pe, pc = l['pelvis_range_deg_estimate'], l['pelvis_range_deg_clip']
 for a in ('yaw', 'tilt', 'roll'): chk('pelvis %s range excess deg' % a, pc[a] - pe[a], 8)
-pen = max([v['max_mm'] for v in l['penetration'].values()] or [0]); chk('max penetration mm', pen, 10)
-chk('limit violation frames', l['total_limit_violation_frames'], 0, '%d')
+def clip_pen_limits():
+    """penetration + limit-violation frames recomputed FROM THE CLIP (needed for Blender FINALs: the bake log describes the BASE, so a CORR fix
+    would still show the BASE's fails). Same measures as finish(): capsule/skin collide() and limit_terms() in the clip's per-clip limit frames."""
+    import torch
+    R_, SF = B.R, B.SF; n = clip['n']; Q = np.repeat(np.asarray(SF['q'], float)[None], n, 0); T = np.repeat(np.asarray(SF['t'], float)[None], n, 0)
+    for b, v in clip['q'].items():
+        if b in SF['i']: a = np.array(v, float).reshape(-1, 4) / 1e4; Q[:, SF['i'][b]] = a[np.arange(n) % len(a)]
+    for b, v in (clip.get('tc') or {}).items():
+        if b in SF['i']: T[:, SF['i'][b]] = np.array(v, float)
+    for b, v in (clip.get('t') or {}).items():
+        if b in SF['i']: a = np.array(v, float).reshape(-1, 3) / 100; T[:, SF['i'][b]] = a[np.arange(n) % len(a)]
+    P_ = R_.Pose(SF, Q, T); Wc = B.q2m(P_.WQ); Pc = P_.WP; B.anat_limits(r['WT'])
+    with torch.no_grad():
+        _, rep = B.collide(B.t_(Wc), B.t_(Pc), idx, B.t_(np.asarray(r['skws'], float)), report=True)
+        _, viol, _ = B.limit_terms(B.t_(Wc), {k: B.t_(B.q2m(r['WT'][k])) for k in B.OPT}, idx)
+    if os.environ.get("QA_LIMDBG"): print("limit frames", {k: np.where(np.sqrt(v.detach().cpu().numpy()) > np.radians(1))[0].tolist() for k, v in viol.items() if (np.sqrt(v.detach().cpu().numpy()) > np.radians(1)).any() and k[1:] != "FT"}, "pen frames>10mm", {k: np.where(v > 10)[0].tolist() for k, v in rep.items() if (v > 10).any()})
+    pen_ = max([float(v.max()) for v in rep.values()] or [0.0]); lim_ = sum(int((np.sqrt(v.detach().cpu().numpy()) > np.radians(1)).sum()) for k, v in viol.items() if k[1:] != 'FT')   # feet excluded: finish() moves the calf's axial twist into the foot BY DESIGN (finish measures limits before that split)
+    return pen_, lim_
+if os.environ.get('QA_CLIP'): pen, nlim = clip_pen_limits(); src = ' (from clip)'
+else: pen, nlim, src = max([v['max_mm'] for v in l['penetration'].values()] or [0]), l['total_limit_violation_frames'], ''
+chk('max penetration mm' + src, pen, 10)
+chk('limit violation frames' + src, nlim, 0, '%d')
 def jit(b):
     k = [x for x in clip['q'] if '[' + b in x][0]; q = np.array(clip['q'][k], float).reshape(-1, 4) / 1e4
     if len(q) < 4: return 0

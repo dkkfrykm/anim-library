@@ -136,10 +136,15 @@ def loop_window(Jg, Gg, fps, lo_frac=.6, B=12):
             if cost < best[0]: best = (cost, i, j)
     return best[1], best[2]
 def crop_blend(Jg, Gg, i, j, B):
+    """crop [i, j) and close the loop over the last B frames by easing in the SEAM MISMATCH only (end frame -> the frame before i):
+    J += w * dJ, G = G @ exp(w * log(G_end^T G_pre)). Blending the end frames toward a different stretch of the motion (frames i-B..i-1)
+    slerped between two unrelated poses up to ~180 deg apart -> the shortest-path axis flipped between frames -> 140-170 deg arm pops
+    inside the blend (dance_11 elbows/wrists), although the seam itself only differed by 14-46 deg."""
     J2 = Jg[i:j].copy(); G2 = Gg[i:j].copy(); L = len(J2)
+    dJ = Jg[i - 1] - Jg[j - 1]; dG = rot_log(np.swapaxes(Gg[j - 1], -1, -2) @ Gg[i - 1])   # [..., 3] local mismatch per joint
     for k in range(B):
         w = (k + 1) / (B + 1); w = w * w * (3 - 2 * w); t = L - B + k
-        J2[t] = J2[t] * (1 - w) + Jg[i - B + k] * w; G2[t] = slerp_m(G2[t], Gg[i - B + k], w)
+        J2[t] = J2[t] + dJ * w; G2[t] = G2[t] @ rodrigues(dG * w)
     return J2, G2
 
 # ---------------- 3: retarget targets ----------------
@@ -568,8 +573,8 @@ def _desc(i, b):
     return _DESC[key]
 
 # ---------------- 5: twist split, encode, metrics ----------------
-FL_SM = int(os.environ.get('MOCAP_FL_SM', '9'))
-def foot_lock(W, Wraw, P, idx, cont, n, WTq):
+FL_SM = int(os.environ.get('MOCAP_FL_SM', '9')); FL_SM_STANCE = int(os.environ.get('MOCAP_FL_SM', '5'))   # stance plants: 5-frame correction smoothing (approved dance_2 v2)
+def foot_lock(W, Wraw, P, idx, cont, n, WTq, sm=None):
     """planted feet stay put: per contact segment the ankle is pinned to its mean position there (eased in/out with a smoothed contact weight);
     two-bone IK on thigh/calf (knee stays in its current plane), foot world rotation kept. Post-solve, so no optimiser jitter."""
     W = W.copy(); W0 = W.copy()
@@ -582,13 +587,18 @@ def foot_lock(W, Wraw, P, idx, cont, n, WTq):
         # bone offsets from the raw solve (positions P belong to it), joint positions rebuilt from the FINAL rotations (after limit projection)
         o1 = np.einsum('nji,nj->ni', Wraw[:, th], P[:, cf] - P[:, th]).mean(0); o2 = np.einsum('nji,nj->ni', Wraw[:, cf], P[:, ft] - P[:, cf]).mean(0)
         h = P[:, th].copy(); k = h + np.einsum('nij,j->ni', W[:, th], o1); a = k + np.einsum('nij,j->ni', W[:, cf], o2); l1 = np.linalg.norm(o1); l2 = np.linalg.norm(o2)
+        # pivot point: MOCAP_PIVOT=toe pins the ball of the foot (toe joint) instead of the ankle -> a planted foot turns about its ball, heel
+        # swinging, like a real pivot (pinning the ankle with free yaw swept the toes around it: in-game toe slide 3.4 cm/frame on dance_2)
+        if os.environ.get('MOCAP_PIVOT', 'ankle') == 'toe':
+            toff = np.asarray(SF['t'][SF['i'][N[s + 'TOE']]], float); pv = a + np.einsum('nij,j->ni', W[:, idx[s + 'FT']], toff)
+        else: pv = a
         seg = np.zeros(n, int) - 1; sid = 0; anchors = []   # contact segments (cyclic wrap joined)
         start = int(np.argmin(c)) if c.min() < .5 else 0
         order = [(start + t) % n for t in range(n)]; cur = None
         for t in order:
             if c[t] > .5:
                 if cur is None: cur = sid; sid += 1; anchors.append([])
-                seg[t] = cur; anchors[cur].append(a[t])
+                seg[t] = cur; anchors[cur].append(pv[t])
             else: cur = None
         anchors = [np.mean(x, 0) for x in anchors]   # (xy used: height stays per frame, so no floor penetration from a mean)
         # planted foot ROTATION too (yaw only: the sole's pitch/roll may roll heel->toe): per segment mean yaw -> toes stop sweeping around the ankle
@@ -605,7 +615,7 @@ def foot_lock(W, Wraw, P, idx, cont, n, WTq):
                         if seg[u] >= 0 and near[t] < 0: near[t] = seg[u]
         for t in range(n):
             if near[t] < 0 or wgt[t] < 1e-3: continue
-            dlt = anchors[near[t]] - a[t]; dlt[2] = 0; tgt = a[t] + wgt[t] * dlt; d = tgt - h[t]; L = np.linalg.norm(d); u = d / max(L, 1e-9)
+            dlt = anchors[near[t]] - pv[t]; dlt[2] = 0; tgt = a[t] + wgt[t] * dlt; d = tgt - h[t]; L = np.linalg.norm(d); u = d / max(L, 1e-9)
             L0 = float(np.linalg.norm(a[t] - h[t]))   # current reach: only a LENGTHENING beyond it is limited (smoothly) -> untouched frames and
             if L > L0:                                  # shortened targets keep their exact leg length (no length flicker on a straight leg)
                 room = max(.999 * (l1 + l2) - L0, 1e-6); L = L0 + room * math.tanh((L - L0) / room)
@@ -623,7 +633,7 @@ def foot_lock(W, Wraw, P, idx, cont, n, WTq):
             W[t, ft] = Wft if os.environ.get('MOCAP_FOOTYAW') != '1' else rodrigues(np.array([[0, 0, wgt[t] * math.atan2(math.sin(segyaw[near[t]] - math.atan2((Wft @ np.array([0, 1.0, 0]))[1], (Wft @ np.array([0, 1.0, 0]))[0])), math.cos(segyaw[near[t]] - math.atan2((Wft @ np.array([0, 1.0, 0]))[1], (Wft @ np.array([0, 1.0, 0]))[0])))]]))[0] @ Wft   # yaw lock: OFF (measured: toes drifted more, 0.3 -> 1.3 u)
         # the IK passes hip wobble straight into the knee (planted foot): smooth the leg CORRECTIONS over ~0.3 s (the data's own leg motion is untouched)
         for b_ in (th, cf):
-            C_ = W[:, b_] @ np.swapaxes(W0[:, b_], -1, -2); cv = sgf(rot_log(C_), int(FL_SM))
+            C_ = W[:, b_] @ np.swapaxes(W0[:, b_], -1, -2); cv = sgf(rot_log(C_), int(sm or FL_SM))
             W[:, b_] = rodrigues(cv) @ W0[:, b_]
         if True:   # thigh changed -> calf/foot world follow; keep the foot's world rotation of the IK result
             pass
@@ -656,11 +666,32 @@ def apply_finger_tc(clip):
     for b, v in FINGER_TC.items(): clip.setdefault('tc', {})[b] = v
     return clip
 
+STANCE_V = float(os.environ.get('MOCAP_STANCE_V', '0.6'))   # cm/frame
+def synth_stance(W, P, idx, ws, fps, n):
+    """feet out of shot: the capture has no foot data, so plants are synthesised from the SOLVED feet. A foot is planted when its sole is
+    within 1.5 cm of the floor AND it moves < STANCE_V cm/frame; low but travelling = step/slide/pivot, left free (pinning one anchor for a
+    whole sway pulled the leg against the root: 83% 'contact', no real lock). Feeds the hinge-only foot_lock (which pins xy, keeps the per-frame height)."""
+    cm = U / 100; H = {}; V = {}
+    for s in 'LR':
+        b = idx[s + 'FT']; sp = sole_points(s)
+        w = P[:, b][:, None] + np.einsum('nij,mj->nmi', W[:, b], sp * float(ws[b])); H[s] = w[:, :, 2].min(1)
+        xy = sgf(w[:, :, :2].mean(1), 5); V[s] = np.linalg.norm(xy - np.roll(xy, 1, 0), axis=-1)
+    fl = np.percentile(np.minimum(H['L'], H['R']), 5); cont = {}
+    if os.environ.get('MOCAP_STANCE_MODE', 'low') == 'low':   # the lower foot always carries the weight (+ the other when equally low)
+        lo = np.where(H['L'] <= H['R'], 'L', 'R')
+        for s, o in (('L', 'R'), ('R', 'L')): cont[s] = ((lo == s) | ((np.abs(H[s] - H[o]) < 1.5 * cm) & (H[s] - fl < 1.5 * cm))).astype(float)
+        return cont
+    for s in 'LR':   # planted = on the floor AND not sliding (a foot that travels while low is a step/slide/pivot -> left free)
+        cont[s] = ((H[s] - fl < 1.5 * cm) & (sgf(V[s], 5) < STANCE_V * cm)).astype(float)
+    return cont
+
 def finish(cfg, r):
     anat_limits(r['WT'])   # per-clip limit frames (rest-local elbows/knees); idempotent, also for callers that never ran bake() (roto3_*)
     sk, W, P, idx, WTq, n, fps = r['sk'], r['W'], r['P'], r['idx'], r['WT'], r['n'], r['fps']
     Wraw = W; W, nproj = project_limits(W, WTq, idx); r['W'] = W   # any frame the optimiser left outside a limit is clamped (eased over neighbours)
-    if r['ginfo']['feet_tracked'] or os.environ.get('MOCAP_FOOTLOCK') == '1': W = foot_lock(W, Wraw, r['P'], idx, r['cont'], n, WTq); W, _ = project_limits(W, WTq, idx); r['W'] = W   # IK may push the ankle out of range
+    stance = not r['ginfo']['feet_tracked'] and os.environ.get('MOCAP_STANCE', '1') == '1'   # untracked feet: synthesised plants (default since dance_2 v2, QA-approved 2026-11-30; judge each dance on the music-off floor cam)
+    if stance: r['cont'] = synth_stance(Wraw, r['P'], idx, np.asarray(sk.ws.cpu() if hasattr(sk.ws, 'cpu') else sk.ws), fps, n)
+    if r['ginfo']['feet_tracked'] or stance or os.environ.get('MOCAP_FOOTLOCK') == '1': W = foot_lock(W, Wraw, r['P'], idx, r['cont'], n, WTq, FL_SM_STANCE if stance else None); W, _ = project_limits(W, WTq, idx); r['W'] = W   # IK may push the ankle out of range
     nb = len(SF['names']); par = SF['parent']
     # local rotations from final world
     Lm = np.zeros((n, nb, 3, 3))
@@ -687,6 +718,7 @@ def finish(cfg, r):
         tc = sgf(tc, 5); dl = tc - tau; aw = Wfa[:, :, 2]   # forearm bone axis (local Z) in world
         W[:, hd] = rodrigues(aw * dl[:, None]) @ W[:, hd]; Lm[:, hd] = np.swapaxes(Wfa, -1, -2) @ W[:, hd]; tau = tc
         info[s + '_pronation_unwrapped_deg_max'] = round(float(np.degrees(np.abs(tu).max())), 1)
+        if os.environ.get('MOCAP_DBG_PRON'): np.savez(os.environ['MOCAP_DBG_PRON'] + '_' + s + '.npz', tau0=2 * np.arctan2(qh[:, :3] @ d, qh[:, 3]), tu=tu, tc=tc, swa=swa, ok=ok_)   # debug dump
         ax = SF['t'][SF['i'][N[s + 'HD']]]; ax = ax / np.linalg.norm(ax)
         for tb, fr in ((N[s + 'T1'], 2 / 3), (N[s + 'T2'], 1 / 3)):
             b = SF['i'][tb]; Lm[:, b] = rodrigues(ax[None] * (fr * tau)[:, None]) @ q2m(SF['q'][b])[None]
